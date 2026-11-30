@@ -1,0 +1,17 @@
+{
+  "repositories": {
+    "vllm": "vllm"
+  },
+  "forks": {
+    "vllm": "https://github.com/YOUR_GITHUB_USER/vllm.git"
+  },
+  "tools": {
+    "gpu_scripts": ".agents/scripts",
+    "gpu_image_deploy": ".agents/skills/vllm-gpu-image-deploy"
+  },
+  "resources": {
+    "machine_endpoints": ".vaws-local/machines/endpoints.json",
+    "user": ".vaws-local/user.json",
+    "tasks": ".vaws-local/tasks"
+  }
+}
