@@ -1,5 +1,4 @@
 /workspace.json
-/vllm/
 /.vaws-local/*
 !/.vaws-local/README.md
 /.worktrees/*
