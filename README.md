@@ -13,6 +13,7 @@
 | `.worktrees/<task>/` | 各任务的独立源码工作树 |
 | `.agents/scripts/`、`.agents/lib/` | 工作区助手、GPU 辅助脚本与共享库 |
 | `.agents/skills/vllm-gpu-image-deploy/` | CUDA 镜像部署与源码覆盖技能 |
+| `.agents/skills/vllm-modelrunner-v2/` | ModelRunner V2 架构边界、编码准则与 PR 检视技能 |
 | `.vaws-local/machines/` | GPU 服务器端点清单，使用前探测 |
 | `.vaws-local/tasks/` | 任务记录与实验输出 |
 | `workspace.json` | 本地仓库、Fork 与资源路径配置 |

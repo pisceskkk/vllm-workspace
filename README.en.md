@@ -11,6 +11,7 @@ Develop official vLLM source, validate it on NVIDIA GPUs, and manage task eviden
 | `.worktrees/<task>/` | Independent source worktrees grouped by task |
 | `.agents/scripts/` and `.agents/lib/` | Workspace helpers, GPU scripts, and shared libraries |
 | `.agents/skills/vllm-gpu-image-deploy/` | CUDA image deployment and source overlays |
+| `.agents/skills/vllm-modelrunner-v2/` | ModelRunner V2 architecture boundaries, coding rules, and PR review gates |
 | `.vaws-local/machines/` | GPU endpoint inventory; probe before use |
 | `.vaws-local/tasks/` | Task notes and raw outputs |
 | `workspace.json` | Local repository, fork, and resource configuration |

@@ -1,0 +1,4 @@
+interface:
+  display_name: "vLLM ModelRunner V2 Guidelines"
+  short_description: "Architecture boundaries, GPU coding patterns, and review gates for MRV2"
+  default_prompt: "Use $vllm-modelrunner-v2 to design, implement, or review changes in vllm/v1/worker/gpu/ following ModelRunner V2 boundaries, zero-sync GPU invariants, and pre-PR gates."
