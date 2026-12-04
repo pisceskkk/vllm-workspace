@@ -1,88 +1,52 @@
-# Pluggable speculative decoding (`spec_decode/`)
+# Speculative decoding and rejection verification
 
-Scope: 64 files in `vllm/v1/worker/gpu/spec_decode/` covering 5 paradigms across
-16 implementation subdirectories plus core modules (`speculator_config.py`,
-`speculator.py`, `rejection_sampler.py`, `rejection_sampler_utils.py`, `fly.py`,
-`draft_logits.py`, `utils.py`, `adaptive_verification.py`,
-`acceptance_estimator.py`, `extract_hidden_states.py`,
-`extract_hidden_states_config.py`).
+Scope includes `worker/gpu/spec_decode/` and its interfaces with the target
+runner, sampler, Attention builders, and Scheduler.
 
-## Boundaries and state ownership
+## Placement and ownership
 
-- **Strict isolation**: Instantiated exclusively on `is_last_pp_rank`. Zero
-  algorithm-name branches in `model_runner.py`. Exactly **7 functional
-  `isinstance(..., DraftModelSpeculator)` sites (8 checks)** are allowed in
-  `model_runner.py`: loading, `BatchSharder`, `get_draft_model()`, draft-layer
-  `dcp_sharded` override, KV layer grouping & `no_attn_metadata`, draft
-  attention binding, and `prepare_propose()`.
-- **Forbidden**: Mismatched inheritance (`RejectionSampler(Sampler)`,
-  `StandaloneAR(TargetDependentAR)`), out-of-kernel gathering of vocab-sized
-  `draft_logits`, and instantiation on non-last PP ranks.
-- **Ownership**: `DraftModelSpeculator` owns the draft model, draft
-  `InputBuffers`, `draft_tokens`, `max_model_len_gpu`, dedicated CG manager,
-  `DraftLogitsCache`, and `OnlineAcceptanceEstimator`. Physical KV pools and
-  `BlockTables` are shared with the target, with draft layers tagged
-  `is_draft_layer=True` (Gemma4 Q-only physical alias exception) and logical
-  metadata isolated.
+- Run proposal on the last PP stage. Keep proposal state with the speculator,
+  verification with `RejectionSampler`, and accepted-token commitment with the
+  runner. Keep method-specific behavior in the speculator and expose precise
+  capabilities for interactions with shared paths.
+- Extend the appropriate class. Retrieval uses `BaseSpeculator`, draft model
+  execution uses `DraftModelSpeculator`, and autoregressive implementations
+  share `AutoRegressiveSpeculator` where their execution semantics match.
+  Use `draft_context()` for draft load, capture, and execution that require
+  the draft PP and workspace context. Keep the draft's logical attention state
+  explicit even when target and draft share physical storage.
+- Put checkpoint or execution capabilities in the method's import-light config.
+  Use `SpeculatorConfig` and the existing registration and specialization
+  paths. Capabilities should describe the required contract rather than
+  assuming it from an algorithm family.
+  [Speculator configuration](https://github.com/vllm-project/vllm/pull/63205/files) ·
+  [Backend capability review](https://github.com/vllm-project/vllm/pull/68798#discussion_r4636653330)
 
-## Capability over identity, Import-Light, and `draft_context()`
+## Verification and batch layout
 
-- **Import-Light config & 4-level resolution**: Per-subdir `config.py` must
-  never import execution classes—declare `speculator_class` as a string path.
-  Resolution order: `register_speculative_method()` (cannot override built-ins)
-  -> 11 built-in methods/model families -> 5 checkpoint auto-detectors ->
-  `specialize()`.
-- **Capability queries only**: Callers inspect semantic capability properties on
-  `SpeculatorConfig` (`uses_target_hidden_states`,
-  `uses_separate_workspace_lane`, `prefer_dense_token_history`,
-  `parallel_drafting`, `projects_context_kv`, `proposes_draft_tokens`,
-  `uses_aux_hidden_states`); never leak internal draft implementation details
-  such as quantization.
-- **Base classes & `draft_context()`**: Retrieval speculators inherit
-  `BaseSpeculator` (`prefer_dense_token_history=True`; `suffix` inserts
-  deterministically in `on_requests_finished` via `sorted(...)` to avoid TP
-  comms). AR models share sibling base `AutoRegressiveSpeculator`. Draft
-  loading, CG capture, and forward MUST run inside `draft_context()`
-  (`single_pp_stage` + optional separate workspace lane). `prepare_propose()`
-  executes strictly in order: `observe_verification()` ->
-  `prepare_watermarking()` -> `draft_logits.assign()`.
+- `RejectionSampler` composes the sampler. Use request-boundary chunking and
+  in-kernel slot mapping where they keep vocabulary-sized buffers bounded.
+  Preserve target sampling semantics and distinguish scheduled, verified,
+  accepted, and rejected tokens.
+- Adaptive verification may reallocate the existing budget and recompute
+  `cu_num_logits` and `query_start_loc` on device. Distinguish the final device
+  layout from the pre-compaction CPU layout. Use the latter only when it is
+  valid for the decision being made.
+- Start result copying while later device work can overlap it. Preserve the
+  required order among token commitment, next-draft proposal, and connector
+  finalization. When the Scheduler needs draft values for grammar validation,
+  enqueue D2H and wait when those values are consumed. If it only needs the
+  width, retain the width and build host placeholders without D2H.
 
-## Rejection verification, FLy, async transfer, and adaptive verification
+## Fused multi-step draft graphs
 
-- **Rejection sampling (`rejection_sampler.py`, `rejection_sampler_utils.py`, `fly.py`)**:
-  `RejectionSampler` composes `Sampler` and keeps Triton launchers as stateless
-  module-level functions. Call `gather_draft_sampled` first to mask unfinished
-  prefill placeholders to `-1`; chunk on request boundaries by
-  `MAX_CHUNK_BYTES = 1 GiB` (single chunk forced under adaptive verification);
-  index `draft_logits` in-kernel via `idx_mapping` (compatible with Block
-  Verification and `FLy` entropy gating).
-- **Async draft token return**: `DraftTokensHandler` returns `[-1] * width`
-  zero-copy when structured outputs are absent; when structured outputs are
-  active, transfer via auxiliary-stream async D2H with deferred sync (never
-  main-thread `synchronize()`).
-- **Lossless adaptive verification (`acceptance_estimator.py`, `adaptive_verification.py`)**:
-  `OnlineAcceptanceEstimator` uses feature `logit(max q)` computed strictly from
-  draft distributions (independent of target sampling, guaranteeing exact
-  losslessness) with all-GPU arrowhead-matrix Newton-IRLS converging every 100
-  steps with zero comms. `AdaptiveVerificationManager.reallocate_drafts()`
-  (invoked from `GPUModelRunner.prepare_inputs()`) launches
-  `_assign_draft_token_budget_kernel` for IEEE-754 bitcast-`int32`
-  order-preserving binary-search quota allocation and in-place recomputation of
-  `cu_num_logits` / `query_start_loc`.
-
-## Five paradigms across 16 implementation directories
-
-| Paradigm | Base Class & Directories | Key Invariants |
-| :--- | :--- | :--- |
-| **A. Model-free GPU retrieval** | `BaseSpeculator`: `ngram`, `suffix` | `prefer_dense_token_history=True` keeps `all_token_ids` in HBM; no weights/KV/CG; deterministic `sorted` insertion in `suffix`. |
-| **B. Single-model AR** | `AutoRegressiveSpeculator` (`autoregressive`): `standalone_ar`, `target_dependent_ar`, `eagle`, `mtp`, `gemma4` | Fused multi-step FULL CG (`_fused_multi_step_decode`); `TargetDependentAR` step 0 reuses target `attn_metadata`/`slot_mappings`; `Gemma4` Q-only physical KV alias. |
-| **C. Multi-module chained MTP** | `DraftModelSpeculator`: `multi_module_mtp` | Selected via `MTPSpeculatorConfig.specialize()`; chains K modules in one `propose()`, right-aligned refill window `cached_draft_*` + `pad_trailing_draft_slots`. |
-| **D. Parallel diffusion / semi-AR** | `DraftModelSpeculator`: `dflash`, `dflash2`, `dspine`, `lilicorr`, `dspark`, `xpress`, `dfly` | `parallel_drafting=True`, `projects_context_kv=True`; `DFlashCudaGraphManager` captures context KV projection + non-causal block forward + sampling; `DSpark` separate workspace lane; `XPress` in-graph K-round Jacobi. |
-| **E. Hidden-state extraction** | `ExtractHiddenStatesSpeculator(DraftModelSpeculator)` (`extract_hidden_states.py`) | `proposes_draft_tokens=False`, `uses_aux_hidden_states=True`; writes multi-layer target hidden states to KV cache for offline training. |
-
-## Cross-module contract (`Runner <-> Speculator`)
-
-- Step-end order is immutable: `sample` -> `AsyncOutput` (start D2H) -> optional
-  `model_state.gather_mm_embeddings(..., draft_lookahead=1)` ->
-  `postprocess_sampled` -> `prepare_propose` + `propose` ->
-  `kv_connector.finalize_step`.
+For a drafter that advances positions, fused replay requires every relevant
+draft attention group to declare `supports_draft_decode_metadata_update`.
+Its builder must update or invalidate derived state through
+`update_draft_decode_metadata()` using capture-safe GPU operations and
+persistent storage. Python in the hook runs at capture time. Replay runs the
+recorded GPU work. Include inherited and auxiliary metadata in the audit.
+When a group lacks support, rebuild metadata between draft steps. Drafters
+with fixed positions do not need the per-step position update.
+[Upstream draft graph contract](https://github.com/vllm-project/vllm/blob/85be8bbf5234a80618fd22ff7ff0cb3a751456c0/docs/design/model_runner_v2.md#fused-multi-step-draft-decoding) ·
+[Fused metadata implementation](https://github.com/vllm-project/vllm/pull/58463/files)
